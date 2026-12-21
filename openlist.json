@@ -21,7 +21,6 @@
     "startPage": "/",
     "realStartPage": "/",
     "search": true,
-    "username": "admin",
-    "password": "password"
+    "pathPassword": "dirpass"
   }
 ]
