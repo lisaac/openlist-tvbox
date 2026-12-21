@@ -20,7 +20,7 @@ var searchDrivers = []; // 参与搜索的驱动名
 var limit_search_show = 200; // 搜索结果上限
 var last_order = 'vod_name_asc'; // 最近一次选择的排序
 const request_timeout = 5000;
-const VERSION = 'OpenList 20261221';
+const VERSION = 'OpenList/WebDAV 20261221';
 const UA = 'Mozilla/5.0'; //默认请求ua
 /* 库函数
  * 打印日志
@@ -406,14 +406,17 @@ const http = function (url, options = {}) {
   opt.headers = headers;
   opt.timeout = options.timeout || request_timeout;
   let res = null;
+  let error = '';
   try {
     res = req(url, opt);
   } catch (e) {
-    console.log(`请求失败 ${getHome(url)}: ${e.message}`);
+    error = String(e && e.message);
+    console.log(`请求失败 ${getHome(url)}: ${error}`);
   }
   const content = res && typeof res.content === 'string' ? res.content : '';
   return {
     code: res ? res.code : 0,
+    error: (res && res.error) || error,
     headers: (res && res.headers) || {},
     content: content,
     text() {
@@ -442,7 +445,7 @@ const http = function (url, options = {}) {
  *   list(path)        -> [{ name, isDir, size, time, thumb }]   失败时抛 Error
  *   resolve(path)     -> { url, header }                         播放地址
  *   link(path)        -> string                                  固定地址(字幕等)
- *   search(wd, limit) -> [{ name, path, isDir }]                 path 相对驱动根目录
+ *   search(wd, limit) -> [{ name, path, isDir }]                 可选，path 相对驱动根目录
  *
  * 新增一种共享方式：实现上述接口后 registerProvider('类型名', 工厂函数)，
  * 配置里用 "type": "类型名" 选择。
@@ -461,6 +464,24 @@ function formatTime(value) {
   const parts = value.split('T');
   if (parts.length < 2) return value;
   return parts[0] + ' ' + parts[1].substring(0, 8);
+}
+
+/** 给 list 加一层短时缓存：浏览、详情、取字幕会连续列同一个目录 */
+function cachedList(fetch) {
+  const cache = {}; // path -> { at, items }
+  const CACHE_TTL = 30 * 1000;
+  return function (path) {
+    path = normPath(path);
+    const hit = cache[path];
+    if (hit && Date.now() - hit.at < CACHE_TTL) return hit.items;
+    const items = fetch(path);
+    const keys = Object.keys(cache);
+    if (keys.length >= 20) {
+      keys.forEach(k => delete cache[k]);
+    }
+    cache[path] = { at: Date.now(), items: items };
+    return items;
+  };
 }
 
 /**
@@ -487,8 +508,6 @@ function createOpenlistDrive(item) {
   }
   // 最长前缀优先
   const paramKeys = Object.keys(params).map(k => [normPath(k), params[k]]).sort((a, b) => b[0].length - a[0].length);
-  const cache = {}; // path -> { at, items }
-  const CACHE_TTL = 30 * 1000;
   let token = '';
 
   function getParams(path) {
@@ -522,10 +541,7 @@ function createOpenlistDrive(item) {
     return res.data;
   }
 
-  function list(path) {
-    path = normPath(path);
-    const hit = cache[path];
-    if (hit && Date.now() - hit.at < CACHE_TTL) return hit.items;
+  const list = cachedList(function (path) {
     const data = call('/api/fs/list', Object.assign(getParams(path), { page: 1, per_page: 0, refresh: false }));
     // 空目录时 content 为 null
     const items = ((data && data.content) || []).map(it => ({
@@ -536,13 +552,8 @@ function createOpenlistDrive(item) {
       thumb: it.thumb || '',
       sign: it.sign || ''
     }));
-    const keys = Object.keys(cache);
-    if (keys.length >= 20) {
-      keys.forEach(k => delete cache[k]);
-    }
-    cache[path] = { at: Date.now(), items: items };
     return items;
-  }
+  });
 
   function findSign(path) {
     try {
@@ -598,6 +609,126 @@ function createOpenlistDrive(item) {
 
 registerProvider('openlist', createOpenlistDrive);
 registerProvider('alist', createOpenlistDrive);
+
+/* ---------------- WebDAV ---------------- */
+
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/** UTF-8 字符串转 base64（QuickJS 里不保证有 btoa） */
+function base64(str) {
+  const bytes = [];
+  encodeURIComponent(str).replace(/%([0-9A-F]{2})|[\s\S]/g, (m, hex) => {
+    bytes.push(hex ? parseInt(hex, 16) : m.charCodeAt(0));
+    return '';
+  });
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63];
+    out += i + 1 < bytes.length ? B64[(n >> 6) & 63] : '=';
+    out += i + 2 < bytes.length ? B64[n & 63] : '=';
+  }
+  return out;
+}
+
+function decodeXml(text) {
+  return String(text || '').replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (m, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (m, n) => String.fromCharCode(parseInt(n, 16)))
+    .replace(/&amp;/g, '&');
+}
+
+/** 取 XML 标签内容，忽略命名空间前缀(D: d: lp1: 等) */
+function xmlTag(xml, tag) {
+  const m = new RegExp('<(?:[\\w-]+:)?' + tag + '(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[\\w-]+:)?' + tag + '>', 'i').exec(xml);
+  return m ? decodeXml(m[1]).trim() : '';
+}
+
+function safeDecode(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch (e) {
+    return text;
+  }
+}
+
+const MONTHS = { jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06', jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12' };
+
+/** "Sun, 12 Oct 2025 08:09:10 GMT" -> "2025-10-12 08:09:10" */
+function formatHttpDate(value) {
+  const m = /(\d{1,2})\s+([A-Za-z]{3})[a-z]*\s+(\d{4})\s+(\d{2}:\d{2}:\d{2})/.exec(value || '');
+  if (!m || !MONTHS[m[2].toLowerCase()]) return formatTime(value);
+  return `${m[3]}-${MONTHS[m[2].toLowerCase()]}-${('0' + m[1]).slice(-2)} ${m[4]}`;
+}
+
+/** 解析 PROPFIND 的 207 响应，selfPath 是被列目录自身的路径(已解码)，需要从结果里排除 */
+function parseMultistatus(xml, selfPath) {
+  const blocks = xml.match(/<(?:[\w-]+:)?response[\s>][\s\S]*?<\/(?:[\w-]+:)?response>/gi) || [];
+  const items = [];
+  blocks.forEach(block => {
+    // href 可能是完整地址也可能只有路径
+    const href = xmlTag(block, 'href').replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]+/i, '').split(/[?#]/)[0];
+    const path = normPath(safeDecode(href));
+    if (!href || path === selfPath) return;
+    items.push({
+      name: baseName(path),
+      isDir: /<(?:[\w-]+:)?collection[\s/>]/i.test(block),
+      size: Number(xmlTag(block, 'getcontentlength')) || 0,
+      time: formatHttpDate(xmlTag(block, 'getlastmodified')),
+      thumb: ''
+    });
+  });
+  return items;
+}
+
+/**
+ * WebDAV
+ * 列目录使用 PROPFIND，需要壳子的 req 支持该方法（FongMi 5.9.4 之后的版本）。
+ * 配置项：
+ *   server             WebDAV 根地址，可带路径，如 http://nas:5005/dav
+ *   startPage          浏览的起始目录
+ *   username/password  Basic 认证账号，不填为匿名
+ *   headers            附加请求头
+ */
+function createWebdavDrive(item) {
+  const server = trimSlash(item.server);
+  const rootPath = normPath(safeDecode(server.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]+/i, '')));
+  const auth = Object.assign({}, item.headers);
+  if (item.username) {
+    auth.Authorization = 'Basic ' + base64(item.username + ':' + (item.password || ''));
+  }
+  const BODY = '<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>';
+
+  function link(path) {
+    return server + (normPath(path) === '/' ? '' : encodePath(path));
+  }
+
+  const list = cachedList(function (path) {
+    const res = http(link(path) + '/', {
+      method: 'PROPFIND',
+      headers: Object.assign({ 'Depth': '1', 'Content-Type': 'application/xml; charset=utf-8' }, auth),
+      body: BODY
+    });
+    if (!/multistatus/i.test(res.content)) {
+      if (/unsupported method/i.test(res.error)) throw new Error('当前壳子不支持 PROPFIND，请升级 TVBox');
+      if (res.code === 401 || res.code === 403) throw new Error(`WebDAV 认证失败(${res.code})`);
+      if (res.code === 404) throw new Error('目录不存在');
+      if (!res.code) throw new Error(`无法连接 ${getHome(server)}`);
+      throw new Error(`不是 WebDAV 响应(${res.code})，可能是壳子不支持 PROPFIND 或地址不对`);
+    }
+    return parseMultistatus(res.content, joinPath(rootPath, path));
+  });
+
+  function resolve(path) {
+    return { url: link(path), header: Object.assign({}, auth) };
+  }
+
+  // WebDAV 没有索引，不提供 search
+  return { list, resolve, link };
+}
+
+registerProvider('webdav', createWebdavDrive);
 
 /* ------------------------------------------------------------------ *
  * 爬虫接口
@@ -656,9 +787,11 @@ function init(ext) {
       }
     });
     const names = Object.keys(__drives);
-    searchDrivers = names.filter(k => __drives[k].searchable);
-    if (searchDrivers.length === 0 && names.length > 0) {
-      searchDrivers = [names[0]];
+    // 只有实现了 search 的驱动才能参与搜索；都没标 search 时取第一个能搜的
+    const canSearch = names.filter(k => typeof __drives[k].search === 'function');
+    searchDrivers = canSearch.filter(k => __drives[k].searchable);
+    if (searchDrivers.length === 0 && canSearch.length > 0) {
+      searchDrivers = [canSearch[0]];
     }
     print('init执行完毕, 驱动:' + names.join(','));
   } catch (e) {

@@ -22,5 +22,13 @@
     "realStartPage": "/",
     "search": true,
     "pathPassword": "dirpass"
+  },
+  {
+    "name": "nas",
+    "type": "webdav",
+    "server": "http://10.1.1.20:5005/dav",
+    "startPage": "/",
+    "username": "tvbox",
+    "password": "mypass"
   }
 ]

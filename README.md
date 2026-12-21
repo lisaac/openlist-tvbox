@@ -1,6 +1,6 @@
 # OpenList-TVBox
 
-> 一个基于 **OpenList API** 的 **TVBox** 兼容爬虫脚本（Spider），用于在 **TVBox** 中直接浏览、搜索和播放 **OpenList** 上的多媒体资源，无需依赖外部 JAR。
+> 一个 **TVBox** 兼容爬虫脚本（Spider），用于在 **TVBox** 中直接浏览、搜索和播放 **OpenList**、**WebDAV** 上的多媒体资源，无需依赖外部 JAR。
 
 ## 功能特性
 
@@ -10,7 +10,8 @@
 * ✅ 支持**账户密码登录**（token 过期自动重新登录）和**目录密码**
 * ✅ 支持目录浏览、按名称/时间/大小排序
 * ✅ 支持视频、音频、**STRM 文件**直链播放，自动匹配同目录字幕
-* ✅ 通过 OpenList 挂载，可播放 **WebDAV / SMB(Samba) / FTP / SFTP** 等共享里的文件
+* ✅ 支持直接连接 **WebDAV** 共享（需要较新的 FongMi 影视，见下文）
+* ✅ 通过 OpenList 挂载，可播放 **SMB(Samba) / FTP / SFTP** 等共享里的文件
 
 ## 快速开始
 
@@ -60,8 +61,8 @@
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
 | `name` | 是 | 显示名称，不能重复 |
-| `server` | 是 | OpenList 地址 |
-| `type` | 否 | 共享类型，默认 `openlist` |
+| `server` | 是 | 服务器地址 |
+| `type` | 否 | 共享类型：`openlist`（默认）或 `webdav` |
 | `startPage` | 否 | 起始目录，相对于当前用户看到的根目录，默认 `/` |
 | `realStartPage` | 否 | 当前用户在 OpenList 里设置的「基本目录」。基本目录不是 `/` 时必须填，否则搜索结果和字幕地址会出错 |
 | `username` / `password` | 否 | 登录账号，不填则以访客身份访问 |
@@ -73,11 +74,31 @@
 | `playRaw` | 否 | 默认向 OpenList 请求网盘直链播放；设为 `false` 时固定使用 `/d` 链接 |
 | `headers` | 否 | 附加请求头 |
 
-## 播放 WebDAV / Samba 共享
+`type` 为 `webdav` 时只用到 `name`、`server`、`startPage`、`username` / `password`、`showAll`、`headers`。
 
-TVBox 的 JS 运行环境只能发普通 HTTP 请求（不支持 WebDAV 列目录用的 `PROPFIND`，也不能建立 SMB 连接），所以脚本不直接访问这些共享，而是交给 OpenList：
+## 直接连接 WebDAV
 
-1. 在 OpenList 后台「存储 → 添加」，驱动选择 **WebDAV** 或 **SMB**，填写共享地址和账号，挂载到某个路径，例如 `/nas`。
+```json
+{
+  "name": "NAS",
+  "type": "webdav",
+  "server": "http://10.1.1.20:5005/dav",
+  "startPage": "/video",
+  "username": "tvbox",
+  "password": "mypass"
+}
+```
+
+* `server` 填 WebDAV 的根地址，可以带路径。
+* 认证方式为 Basic，不支持 Digest。
+* WebDAV 没有索引，不参与搜索。
+* **对壳子有要求**：列目录用的是 `PROPFIND` 方法。FongMi 影视在 5.9.4 之后的版本才允许 JS 发送该方法；5.9.4 及更早版本、以及 OK影视、takagen99、TVBoxOS 等分支目前都不支持，分类里会显示"当前壳子不支持 PROPFIND"或"不是 WebDAV 响应"。这种情况请改用下面的 OpenList 挂载方式。
+
+## 通过 OpenList 播放 Samba / WebDAV 等共享
+
+TVBox 的 JS 运行环境不能建立 SMB 连接，旧壳子也发不了 `PROPFIND`，这时可以把共享交给 OpenList：
+
+1. 在 OpenList 后台「存储 → 添加」，驱动选择 **SMB** 或 **WebDAV**，填写共享地址和账号，挂载到某个路径，例如 `/nas`。
 2. 确认 TVBox 使用的用户能看到这个路径。
 3. openlist.json 无需改动；想让它单独显示成一个分类，可以再加一项并把 `startPage` 设为 `/nas`。
 

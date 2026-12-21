@@ -34,7 +34,33 @@ const servers = {
   'http://s1:5244': { base: '/', users: {}, dirPassword: { '/私密': '123' } },
   'http://s2:5244': { base: '/tvbox', users: { tv: 'pass' } },
 };
-const state = { log: [], tokens: new Set(), tokenSeq: 0 };
+// shell: new=放行 PROPFIND; reject=抛 Unsupported method(FongMi 5.9.4); get=悄悄改成 GET(其它分支)
+const state = { log: [], tokens: new Set(), tokenSeq: 0, shell: 'new' };
+
+/* ---------------- 模拟的 WebDAV 服务器，根地址 http://dav:5005/dav ---------------- */
+
+const DAV_AUTH = 'Basic ' + Buffer.from('tv:p@ss字').toString('base64');
+const DAV_TREE = {
+  '/dav/影视': [['第 1 集 & #1.mkv', 2048], ['第 1 集 & #1.srt', 10], ['子目录', null], ['a.txt', 5]],
+  '/dav/影视/子目录': [],
+};
+const enc = (p) => p.split('/').map(encodeURIComponent).join('/');
+const xml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+
+function handleDav(method, url, opt) {
+  const real = decodeURIComponent(url.replace('http://dav:5005', '').replace(/\/$/, ''));
+  if (opt.headers.Authorization !== DAV_AUTH) return { code: 401, content: 'Unauthorized' };
+  if (method !== 'PROPFIND') return { code: 200, content: '<html>index of ' + real + '</html>' };
+  assert.equal(opt.headers.Depth, '1');
+  assert.match(opt.body, /propfind/);
+  if (!(real in DAV_TREE)) return { code: 404, content: 'Not Found' };
+  // 故意混用前缀、完整地址 href、不同的日期和 collection 写法
+  const self = `<D:response><D:href>${xml(enc(real))}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>`;
+  const rows = DAV_TREE[real].map(([name, size], i) => size === null
+    ? `<d:response xmlns:d="DAV:"><d:href>http://dav:5005${xml(enc(real + '/' + name))}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection xmlns:d="DAV:"/></d:resourcetype><d:getlastmodified>Thu, 02 Jan 2025 03:04:05 GMT</d:getlastmodified></d:prop></d:propstat></d:response>`
+    : `<D:response>\n<D:href>${xml(enc(real + '/' + name))}</D:href><D:propstat><D:prop><lp1:resourcetype/><lp1:getcontentlength>${size}</lp1:getcontentlength><lp1:getlastmodified>Sun, ${i + 5} Oct 2025 08:09:10 GMT</lp1:getlastmodified></D:prop></D:propstat></D:response>`);
+  return { code: 207, content: `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:lp1="DAV:">${self}${rows.join('')}</D:multistatus>` };
+}
 
 const ok = (data) => ({ code: 200, message: 'success', data });
 const fail = (code, message) => ({ code, message, data: null });
@@ -93,11 +119,14 @@ function handle(url, opt) {
 // 按 FongMi 的 req 行为做约束：同步、方法白名单、data 与 body 互斥
 globalThis.req = (url, opt = {}) => {
   state.log.push({ url, opt });
-  const method = (opt.method || 'GET').toUpperCase();
-  if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'].includes(method)) throw new Error('Unsupported method');
+  let method = (opt.method || 'GET').toUpperCase();
+  if (method === 'PROPFIND' && state.shell === 'reject') throw new Error('Unsupported method');
+  if (method === 'PROPFIND' && state.shell === 'get') method = 'GET';
+  if (!['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'PROPFIND'].includes(method)) throw new Error('Unsupported method');
   if (opt.data != null && opt.body != null) throw new Error('data and body are mutually exclusive');
   for (const v of Object.values(opt.headers || {})) assert.equal(typeof v, 'string');
   if (url === 'http://cfg/openlist.json') return { code: 200, content: JSON.stringify(CONFIG) };
+  if (url.startsWith('http://dav:5005/')) return handleDav(method, url, opt);
   const out = handle(url, opt);
   return { code: 200, content: typeof out === 'string' ? out : JSON.stringify(out) };
 };
@@ -107,6 +136,8 @@ const CONFIG = [
   { name: '访客', server: 'http://s1:5244/', params: { '/私密': { password: '123' } } },
   { name: '登录', server: 'http://s2:5244', realStartPage: '/tvbox', search: true, username: 'tv', password: 'pass' },
   { name: '全部', server: 'http://s1:5244', startPage: '/电影', showAll: true, search: true },
+  { name: 'DAV', type: 'webdav', server: 'http://dav:5005/dav/', startPage: '/影视', username: 'tv', password: 'p@ss字', search: true },
+  { name: '匿名DAV', type: 'webdav', server: 'http://dav:5005/dav' },
   { name: '坏类型', server: 'http://s1:5244', type: 'samba' },
 ];
 
@@ -123,14 +154,14 @@ const fresh = (ext = CONFIG) => { state.log.length = 0; spider.init(ext); };
 test('init 不发登录请求，离线或未知类型的驱动不影响其它驱动', () => {
   fresh();
   assert.equal(state.log.length, 0);
-  assert.deepEqual(J(spider.home(true)).class.map((x) => x.type_id), ['离线$/', '访客$/', '登录$/', '全部$/电影/']);
+  assert.deepEqual(J(spider.home(true)).class.map((x) => x.type_id), ['离线$/', '访客$/', '登录$/', '全部$/电影/', 'DAV$/影视/', '匿名DAV$/']);
 });
 
 test('init 支持 http 地址、JSON 字符串、{drives:[]}，非法 ext 不抛异常', () => {
   fresh('http://cfg/openlist.json;7');
-  assert.equal(J(spider.home(true)).class.length, 4);
+  assert.equal(J(spider.home(true)).class.length, 6);
   fresh(JSON.stringify({ drives: CONFIG }));
-  assert.equal(J(spider.home(true)).class.length, 4);
+  assert.equal(J(spider.home(true)).class.length, 6);
   fresh('./openlist.json');
   assert.deepEqual(J(spider.home(true)).class, []);
   fresh();
@@ -214,4 +245,37 @@ test('搜索：无需先浏览、多驱动、还原基本目录、结果可进�
   assert.equal(J(spider.detail(dirs[0].vod_id)).list[0].vod_name, '剧[搜]');
   assert.equal(J(spider.detail('登录$/剧#search##all#')).list[0].vod_name, '剧[搜]');
   assert.deepEqual(J(spider.search('', false)).list, []);
+});
+
+test('WebDAV：PROPFIND 列目录、排除自身、解析各种写法', () => {
+  fresh();
+  const list = J(spider.category('DAV$/影视/', '1', true, {})).list;
+  assert.deepEqual(list.map((x) => [x.vod_name, x.vod_tag]), [['子目录', 'folder'], ['第 1 集 & 1.mkv', 'file']]);
+  assert.equal(list[0].vod_id, 'DAV$/影视/子目录/');
+  assert.equal(list[1].vod_id, 'DAV$/影视/第 1 集 & #1.mkv');
+  assert.equal(list[1].vod_remarks, '25-10-05\t2KB🏷️');
+  assert.equal(list[0].vod_remarks, '25-01-02\t 文件夹');
+  assert.deepEqual(J(spider.category('DAV$/影视/子目录/', '1', true, {})).list, []);
+  assert.match(names(spider.category('DAV$/不存在/', '1', true, {}))[0], /目录不存在/);
+  assert.match(names(spider.category('匿名DAV$/', '1', true, {}))[0], /认证失败/);
+});
+
+test('WebDAV：播放带 Basic 认证头，字幕地址正确，不参与搜索', () => {
+  const [[, id]] = plays(spider.detail('DAV$/影视/第 1 集 & #1.mkv'));
+  const vod = J(spider.play('DAV', id, []));
+  assert.equal(vod.url, 'http://dav:5005/dav/' + ['影视', '第 1 集 & #1.mkv'].map(encodeURIComponent).join('/'));
+  assert.deepEqual(vod.header, { Authorization: DAV_AUTH });
+  assert.equal(vod.subt, 'http://dav:5005/dav/' + ['影视', '第 1 集 & #1.srt'].map(encodeURIComponent).join('/'));
+  state.log.length = 0;
+  spider.search('第', false);
+  assert.ok(state.log.every((x) => !x.url.startsWith('http://dav')));
+});
+
+test('WebDAV：壳子不支持 PROPFIND 时给出明确提示', () => {
+  for (const [shell, reg] of [['reject', /不支持 PROPFIND/], ['get', /不是 WebDAV 响应\(200\)/]]) {
+    fresh();
+    state.shell = shell;
+    assert.match(names(spider.category('DAV$/影视/', '1', true, {}))[0], reg);
+  }
+  state.shell = 'new';
 });
